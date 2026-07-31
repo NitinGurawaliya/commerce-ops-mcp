@@ -1,0 +1,100 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Customer {
+  id        String   @id
+  email     String   @unique
+  name      String
+  tier      String   // standard | vip
+  notes     String?
+  createdAt DateTime @default(now())
+  orders    Order[]
+}
+
+model Order {
+  id          String        @id
+  customerId  String
+  customer    Customer      @relation(fields: [customerId], references: [id])
+  status      String        // pending | paid | processing | fulfilled | cancelled | on_hold
+  totalCents  Int
+  currency    String        @default("USD")
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  payment     Payment?
+  fulfillment Fulfillment?
+  events      OrderEvent[]
+  tokens      ResolutionToken[]
+}
+
+model Payment {
+  id          String    @id
+  orderId     String    @unique
+  order       Order     @relation(fields: [orderId], references: [id])
+  status      String    // authorized | captured | failed | refunded | voided
+  amountCents Int
+  providerRef String
+  capturedAt  DateTime?
+  createdAt   DateTime  @default(now())
+}
+
+model Fulfillment {
+  id             String    @id
+  orderId        String    @unique
+  order          Order     @relation(fields: [orderId], references: [id])
+  status         String    // unfulfilled | picking | shipped | delivered | failed
+  trackingNumber String?
+  carrier        String?
+  shippedAt      DateTime?
+  /// When true, resolution steps for this order may fail partially (seeded flaky path).
+  flakyResolve   Boolean   @default(false)
+  createdAt      DateTime  @default(now())
+}
+
+model OrderEvent {
+  id        String   @id @default(cuid())
+  orderId   String
+  order     Order    @relation(fields: [orderId], references: [id])
+  source    String   // order | payment | fulfillment | ops
+  type      String
+  message   String
+  createdAt DateTime @default(now())
+
+  @@index([orderId, createdAt])
+}
+
+model Incident {
+  id        String   @id
+  title     String
+  severity  String   // low | medium | high
+  status    String   // open | resolved
+  /// Comma-separated affected systems, e.g. "payments,fulfillment"
+  affects   String
+  summary   String
+  startedAt DateTime
+  createdAt DateTime @default(now())
+}
+
+/// One-time confirmation tokens for resolution actions.
+/// Guarantees: idempotency (used tokens cannot re-apply) and staleness (expiry).
+/// Does NOT protocol-enforce human approval — that relies on tool descriptions
+/// instructing the agent to call confirm_and_resolve only after explicit user approval.
+model ResolutionToken {
+  id        String    @id @default(cuid())
+  token     String    @unique
+  orderId   String
+  order     Order     @relation(fields: [orderId], references: [id])
+  action    String    // sync_order_to_paid | attach_tracking | hold_and_escalate
+  payloadJson String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([token])
+  @@index([orderId])
+}
