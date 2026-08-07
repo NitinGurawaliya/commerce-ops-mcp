@@ -3,17 +3,73 @@ generator client {
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
+// --- Postgres enums (invalid values rejected at the DB layer) ---
+
+enum OrderStatus {
+  pending
+  paid
+  processing
+  fulfilled
+  cancelled
+  on_hold
+}
+
+enum PaymentStatus {
+  authorized
+  captured
+  failed
+  refunded
+  voided
+}
+
+enum FulfillmentStatus {
+  unfulfilled
+  picking
+  shipped
+  delivered
+  failed
+}
+
+enum CustomerTier {
+  standard
+  vip
+}
+
+enum EventSource {
+  order
+  payment
+  fulfillment
+  ops
+}
+
+enum IncidentSeverity {
+  low
+  medium
+  high
+}
+
+enum IncidentStatus {
+  open
+  resolved
+}
+
+/// Allowlisted MCP apply actions only.
+enum ApplyAction {
+  reconcile_order_paid
+  place_order_on_hold
+}
+
 model Customer {
-  id        String   @id
-  email     String   @unique
+  id        String       @id
+  email     String       @unique
   name      String
-  tier      String   // standard | vip
+  tier      CustomerTier
   notes     String?
-  createdAt DateTime @default(now())
+  createdAt DateTime     @default(now())
   orders    Order[]
 }
 
@@ -21,9 +77,11 @@ model Order {
   id          String        @id
   customerId  String
   customer    Customer      @relation(fields: [customerId], references: [id])
-  status      String        // pending | paid | processing | fulfilled | cancelled | on_hold
+  status      OrderStatus
   totalCents  Int
   currency    String        @default("USD")
+  /// When true, apply path can inject an audit-write failure (tests / demo rollback).
+  flakyApply  Boolean       @default(false)
   createdAt   DateTime      @default(now())
   updatedAt   DateTime      @updatedAt
   payment     Payment?
@@ -33,68 +91,75 @@ model Order {
 }
 
 model Payment {
-  id          String    @id
-  orderId     String    @unique
-  order       Order     @relation(fields: [orderId], references: [id])
-  status      String    // authorized | captured | failed | refunded | voided
+  id          String        @id
+  orderId     String        @unique
+  order       Order         @relation(fields: [orderId], references: [id])
+  status      PaymentStatus
   amountCents Int
   providerRef String
   capturedAt  DateTime?
-  createdAt   DateTime  @default(now())
+  createdAt   DateTime      @default(now())
 }
 
 model Fulfillment {
-  id             String    @id
-  orderId        String    @unique
-  order          Order     @relation(fields: [orderId], references: [id])
-  status         String    // unfulfilled | picking | shipped | delivered | failed
+  id             String            @id
+  orderId        String            @unique
+  order          Order             @relation(fields: [orderId], references: [id])
+  status         FulfillmentStatus
   trackingNumber String?
   carrier        String?
   shippedAt      DateTime?
-  /// When true, resolution steps for this order may fail partially (seeded flaky path).
-  flakyResolve   Boolean   @default(false)
-  createdAt      DateTime  @default(now())
+  createdAt      DateTime          @default(now())
 }
 
 model OrderEvent {
-  id        String   @id @default(cuid())
-  orderId   String
-  order     Order    @relation(fields: [orderId], references: [id])
-  source    String   // order | payment | fulfillment | ops
-  type      String
-  message   String
-  createdAt DateTime @default(now())
+  id          String      @id @default(cuid())
+  orderId     String
+  order       Order       @relation(fields: [orderId], references: [id])
+  source      EventSource
+  type        String
+  message     String
+  /// Resolution token that produced this audit row (idempotent retry lookup).
+  token       String?
+  /// Serialized ApplyOutcome for successful/escalation applies (replay on retry).
+  outcomeJson String?
+  createdAt   DateTime    @default(now())
 
   @@index([orderId, createdAt])
+  @@index([token, type])
 }
 
 model Incident {
-  id        String   @id
+  id        String           @id
   title     String
-  severity  String   // low | medium | high
-  status    String   // open | resolved
+  severity  IncidentSeverity
+  status    IncidentStatus
   /// Comma-separated affected systems, e.g. "payments,fulfillment"
   affects   String
   summary   String
   startedAt DateTime
-  createdAt DateTime @default(now())
+  createdAt DateTime         @default(now())
 }
 
-/// One-time confirmation tokens for resolution actions.
-/// Guarantees: idempotency (used tokens cannot re-apply) and staleness (expiry).
-/// Does NOT protocol-enforce human approval — that relies on tool descriptions
-/// instructing the agent to call confirm_and_resolve only after explicit user approval.
+/// One-time confirmation tokens for allowlisted apply actions.
+/// Guarantees: idempotency (replay prior outcome) and staleness (expiry).
+/// Does NOT protocol-enforce human approval — that remains agent/description convention.
 model ResolutionToken {
-  id        String    @id @default(cuid())
-  token     String    @unique
-  orderId   String
-  order     Order     @relation(fields: [orderId], references: [id])
-  action    String    // sync_order_to_paid | attach_tracking | hold_and_escalate
+  id          String      @id @default(cuid())
+  token       String      @unique
+  orderId     String
+  order       Order       @relation(fields: [orderId], references: [id])
+  action      ApplyAction
   payloadJson String
-  expiresAt DateTime
-  usedAt    DateTime?
-  createdAt DateTime  @default(now())
+  expiresAt   DateTime
+  usedAt      DateTime?
+  createdAt   DateTime    @default(now())
 
   @@index([token])
   @@index([orderId])
 }
+
+/// DB invariants (not expressible as Prisma attributes) live in:
+///   prisma/sql/order_paid_requires_captured.sql
+/// - positive amount CHECKs on Order/Payment
+/// - trigger: Order.status = paid requires related Payment.status = captured

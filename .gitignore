@@ -10,4 +10,7 @@ prisma/*.db-journal
 coverage/
 .vscode/
 .idea/
+.cursor/
+.assignment.txt
+
 
